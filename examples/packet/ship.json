@@ -1,0 +1,11 @@
+{
+  "packId": "example.packet",
+  "name": "Packet Boat",
+  "version": "1.0.0",
+  "baseShipSlug": "brigantine",
+  "model": "packet.glb",
+  "sails": ["Mainsail"],
+  "waterlineY": 0,
+  "spriteSizePx": 32,
+  "paintover": "dockside-painted.png"
+}
