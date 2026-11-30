@@ -19,10 +19,11 @@ export function requireRecord(value, keys, label) {
 
 export function shipBakeDefinition(config) {
   return {
-    version: 1,
+    version: config.oars ? 2 : 1,
     id: `${config.packId}:ship`,
     baseShipSlug: config.baseShipSlug,
     image: "ships/color.png",
-    sinkDepth: "ships/sink-depth.png"
+    sinkDepth: "ships/sink-depth.png",
+    ...(config.oars ? { rowing: { stationCount: config.oars.stations.length, patches: "ships/oars.bin" } } : {})
   };
 }

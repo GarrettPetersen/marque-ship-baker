@@ -1,21 +1,23 @@
+import * as THREE from "three";
+import { makeShipBakeCamera, projectShipBakePoint, shipBakeScreenHeading, shipBakeYawForScreenDirection } from "../tools/ship-bake-camera.mjs";
+import { rasterizeDepthTriangle } from "../tools/ship-bake-depth-raster.mjs";
+import { shipBakeLightScale } from "./shipBakeLighting.js";
+import { makeOarStationTriangles, rowingOarPose, staffedOarStations } from "./shipOarRig.js";
 import { ATLAS_HEIGHT, COLUMNS, DOCK_HEIGHT, DOCK_WIDTH, FRAME_SIZE, HEADINGS, LUFFING_PHASES,
   SHEET_HEIGHT, SHEET_WIDTH, STATES, WATERLINE_DEPTH_BYTE } from "./format.mjs";
+import { MAX_OAR_PATCH_BYTES, OAR_PATCH_MODES, OAR_PATCH_PHASES, OAR_PATCH_SAIL_STATES } from "./oar-patches.mjs";
 
 const ELEVATION_COSINE = Math.SQRT1_2;
-const SHIP_LIGHT = [0.5, 0.8, 0.33];
 
 export function bakeSailing({ triangles, bounds }, config) {
   const centered = centerAtWaterline(triangles, bounds, config.waterlineY);
   const states = STATES.map(state => prepareSails(centered, state));
-  const angles = Array.from({ length: HEADINGS }, (_, heading) => {
-    const screenAngle = heading * Math.PI * 2 / HEADINGS;
-    // A 45-degree camera foreshortens depth. Resolve model yaw from the
-    // intended screen heading so images and steering select the same frame.
-    return Math.atan2(Math.cos(screenAngle), -Math.sin(screenAngle) / ELEVATION_COSINE);
-  });
-  const projections = angles.map(yaw => sailingProjection(yaw));
+  const rowing = config.oars && prepareOars(config, bounds);
+  const geometry = rowing ? [...states, ...rowing.flat()] : states;
+  const projections = Array.from({ length: HEADINGS }, (_, heading) =>
+    rowing ? productionProjection(heading) : legacyProjection(heading));
   let maxRadius = 0, minHeight = 0, maxHeight = 0;
-  for (const state of states) for (const { vertices } of state) for (const { point } of vertices) {
+  for (const state of geometry) for (const { vertices } of state) for (const { point } of vertices) {
     minHeight = Math.min(minHeight, point[1]);
     maxHeight = Math.max(maxHeight, point[1]);
     for (const project of projections) {
@@ -29,16 +31,16 @@ export function bakeSailing({ triangles, bounds }, config) {
   const scale = config.spriteSizePx / (maxRadius * 2);
   const color = createRaster(SHEET_WIDTH, ATLAS_HEIGHT);
   const sinkDepth = createRaster(SHEET_WIDTH, ATLAS_HEIGHT);
+  const viewport = { width: FRAME_SIZE, height: FRAME_SIZE, originX: FRAME_SIZE / 2, originY: FRAME_SIZE / 2, scale };
   for (const [stateIndex, state] of states.entries()) for (const [heading, projection] of projections.entries()) {
-    const frame = rasterize(state, projection, {
-      width: FRAME_SIZE, height: FRAME_SIZE, originX: FRAME_SIZE / 2, originY: FRAME_SIZE / 2, scale
-    });
+    const frame = rasterize(state, projection, viewport);
     const x = heading % COLUMNS * FRAME_SIZE;
     const y = stateIndex * SHEET_HEIGHT + Math.floor(heading / COLUMNS) * FRAME_SIZE;
     putRaster(color, frame, x, y);
     putRaster(sinkDepth, heightRaster(frame, minHeight, maxHeight), x, y);
   }
-  return { color, sinkDepth };
+  const oarPatches = rowing && bakeOarPatches(config, rowing, states, projections, viewport, minHeight, maxHeight);
+  return { color, sinkDepth, oarPatches };
 }
 
 export function bakeDockside({ triangles, bounds }, config) {
@@ -58,6 +60,47 @@ export function bakeDockside({ triangles, bounds }, config) {
   return { ...rasterize(trianglesDocked, project, {
     width: DOCK_WIDTH, height: DOCK_HEIGHT, originX: DOCK_WIDTH / 2, originY: waterlinePx, scale
   }), waterlinePx };
+}
+
+// Version 1 documented clockwise sheets. New bakes share the production camera
+// and heading order; preserve the old file contract for existing sail-only mods.
+function legacyProjection(heading) {
+  const angle = heading * Math.PI * 2 / HEADINGS;
+  return sailingProjection(Math.atan2(Math.cos(angle), -Math.sin(angle) / ELEVATION_COSINE));
+}
+
+function productionProjection(heading) {
+  const camera = makeShipBakeCamera(THREE);
+  const yaw = shipBakeYawForScreenDirection(THREE, shipBakeScreenHeading(heading), camera);
+  const rotation = new THREE.Matrix4().makeRotationY(yaw);
+  const viewport = { width: 2, height: 2 };
+  return point => {
+    const rotated = new THREE.Vector3(...point).applyMatrix4(rotation);
+    const projected = projectShipBakePoint(rotated, camera, viewport);
+    return { x: projected.x - 1, y: projected.y - 1, depth: projected.z, world: rotated.toArray() };
+  };
+}
+
+function prepareOars(config, { min, max }) {
+  const { stations, sweepScale, liftScale } = config.oars;
+  const poseOptions = { sweepScale, liftScale };
+  const centerX = (min[0] + max[0]) / 2;
+  const centerZ = (min[2] + max[2]) / 2;
+  const pivots = stations.flatMap((station, bankIndex) => station.map(([x, y, z]) => {
+    const pivot = new THREE.Vector3(x - centerX, y - config.waterlineY, z - centerZ);
+    const side = Math.sign(pivot.x);
+    const tips = Array.from({ length: OAR_PATCH_PHASES }, (_, phase) => pivot.y + 1.35 * rowingOarPose(phase, poseOptions).lift);
+    if (!side || pivot.y < 0 || Math.min(...tips) >= 0 || Math.max(...tips) <= 0) {
+      throw new Error("Oar pivots must be off the centerline and let the blade cross the waterline");
+    }
+    return { pivot, side, bankIndex };
+  }));
+  return OAR_PATCH_MODES.map(mode => Array.from({ length: OAR_PATCH_PHASES }, (_, phase) =>
+    pivots.flatMap(entry => makeOarStationTriangles(entry, config.oars, phase, mode, poseOptions).map(triangle => ({
+      station: entry.bankIndex,
+      productionColor: triangle.color,
+      vertices: triangle.points.map(point => ({ point: point.toArray() }))
+    })))));
 }
 
 function sailingProjection(yaw) {
@@ -123,51 +166,44 @@ function midpoint(a, b) {
 }
 
 function rasterize(triangles, project, { width, height, originX, originY, scale }) {
-  const image = createRaster(width, height);
-  const depth = new Float32Array(width * height).fill(-Infinity);
-  const modelHeight = new Float32Array(width * height);
+  const frame = {
+    ...createRaster(width, height),
+    depth: new Float32Array(width * height).fill(-Infinity),
+    modelHeight: new Float32Array(width * height)
+  };
+  rasterTriangles(frame, triangles, project, { width, height, originX, originY, scale });
+  return frame;
+}
+
+function rasterTriangles(frame, triangles, project, { width, height, originX, originY, scale }) {
+  const { depth, modelHeight, data } = frame;
   for (const triangle of triangles) {
     const points = triangle.vertices.map(vertex => {
       const p = project(vertex.point);
       return { ...p, x: p.x * scale + originX, y: p.y * scale + originY, vertex };
     });
     const [a, b, c] = points;
-    const area = edge(a, b, c.x, c.y);
-    if (Math.abs(area) < 1e-9) continue;
-    const light = surfaceLight(a.world, b.world, c.world);
-    const minX = Math.max(0, Math.floor(Math.min(a.x, b.x, c.x)));
-    const maxX = Math.min(width - 1, Math.ceil(Math.max(a.x, b.x, c.x)));
-    const minY = Math.max(0, Math.floor(Math.min(a.y, b.y, c.y)));
-    const maxY = Math.min(height - 1, Math.ceil(Math.max(a.y, b.y, c.y)));
-    for (let y = minY; y <= maxY; y++) for (let x = minX; x <= maxX; x++) {
-      const sampleX = x + 0.5, sampleY = y + 0.5;
-      const w0 = edge(b, c, sampleX, sampleY) / area;
-      const w1 = edge(c, a, sampleX, sampleY) / area;
-      const w2 = 1 - w0 - w1;
-      if (w0 < -1e-7 || w1 < -1e-7 || w2 < -1e-7) continue;
-      const index = y * width + x;
-      const z = a.depth * w0 + b.depth * w1 + c.depth * w2;
-      if (z <= depth[index]) continue;
-      const rgb = fragmentColor(triangle, w0, w1, w2, light);
-      if (!rgb) continue;
-      depth[index] = z;
+    const normal = surfaceNormal(a.world, b.world, c.world);
+    const light = shipBakeLightScale(normal);
+    const oarColor = triangle.productionColor && [
+      Math.round(triangle.productionColor.r * light), Math.round(triangle.productionColor.g * light),
+      Math.round(triangle.productionColor.b * light), 255
+    ];
+    rasterizeDepthTriangle(points.map(point => ({ ...point, z: point.depth })), { width, height }, depth, (index, w0, w1, w2) => {
+      const rgb = oarColor || fragmentColor(triangle, w0, w1, w2, light);
+      if (!rgb) return false;
       modelHeight[index] = a.vertex.point[1] * w0 + b.vertex.point[1] * w1 + c.vertex.point[1] * w2;
-      image.data.set(rgb, index * 4);
-    }
+      data.set(rgb, index * 4);
+      return true;
+    });
   }
-  return { ...image, modelHeight };
 }
 
-function edge(a, b, x, y) {
-  return (x - a.x) * (b.y - a.y) - (y - a.y) * (b.x - a.x);
-}
-
-function surfaceLight(a, b, c) {
+function surfaceNormal(a, b, c) {
   const u = b.map((n, i) => n - a[i]), v = c.map((n, i) => n - a[i]);
-  const normal = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-  const length = Math.hypot(...normal);
-  const directional = normal.reduce((sum, n, i) => sum + n * SHIP_LIGHT[i], 0) / (length || 1);
-  return 0.62 + 0.38 * Math.max(0, Math.min(1, directional));
+  const [x, y, z] = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+  const length = Math.hypot(x, y, z) || 1;
+  return { x: x / length, y: y / length, z: z / length };
 }
 
 function fragmentColor(triangle, w0, w1, w2, light) {
@@ -192,14 +228,57 @@ function linearToSrgb(channel) {
   return channel <= 0.0031308 ? 12.92 * channel : 1.055 * channel ** (1 / 2.4) - 0.055;
 }
 
+// Render each station on the same z-buffer. Stored changes contain only pixels
+// newly exposed by that station after accounting for hull and other oar depth.
+function bakeOarPatches(config, oars, states, projections, viewport, minHeight, maxHeight) {
+  const hasSails = config.sails.length > 0;
+  const order = staffedOarStations(config.oars.stations.length, config.oars.stations.length);
+  const bytes = Buffer.alloc(MAX_OAR_PATCH_BYTES);
+  bytes.set([77, 82, 79, 50, order.length, Number(hasSails)]);
+  let offset = 6;
+  const sailStates = hasSails ? OAR_PATCH_SAIL_STATES : ["full"];
+  for (const sail of sailStates) for (const mode of oars) for (const [phase, posed] of mode.entries()) {
+    const state = sail === "luffing" ? 3 + phase : STATES.indexOf(sail);
+    const stations = order.map(station => posed.filter(triangle => triangle.station === station));
+    for (const project of projections) {
+      const frame = rasterize(states[state], project, viewport);
+      for (const triangles of stations) {
+        const before = frame.depth.slice();
+        rasterTriangles(frame, triangles, project, viewport);
+        const countOffset = offset;
+        offset += 2;
+        if (offset > bytes.length) throw new Error("Oar patches exceed the 4 MiB limit; simplify the oar geometry");
+        let count = 0;
+        for (let pixel = 0; pixel < before.length; pixel++) {
+          if (before[pixel] === frame.depth[pixel]) continue;
+          if (offset + 6 > bytes.length) throw new Error("Oar patches exceed the 4 MiB limit; simplify the oar geometry");
+          bytes.writeUInt16LE(pixel, offset);
+          const color = pixel * 4;
+          bytes[offset + 2] = frame.data[color];
+          bytes[offset + 3] = frame.data[color + 1];
+          bytes[offset + 4] = frame.data[color + 2];
+          bytes[offset + 5] = heightByte(frame.modelHeight[pixel], minHeight, maxHeight);
+          offset += 6;
+          count++;
+        }
+        bytes.writeUInt16LE(count, countOffset);
+      }
+    }
+  }
+  return bytes.subarray(0, offset);
+}
+
+function heightByte(y, minHeight, maxHeight) {
+  return y < 0 ? Math.round((1 - y / minHeight) * (WATERLINE_DEPTH_BYTE - 1)) :
+    WATERLINE_DEPTH_BYTE + Math.round(y / maxHeight * (255 - WATERLINE_DEPTH_BYTE));
+}
+
 function heightRaster(image, minHeight, maxHeight) {
   const result = createRaster(image.width, image.height);
   for (let index = 0; index < image.modelHeight.length; index++) {
     const byte = index * 4;
     if (image.data[byte + 3] === 0) continue;
-    const y = image.modelHeight[index];
-    const depth = y < 0 ? Math.round((1 - y / minHeight) * (WATERLINE_DEPTH_BYTE - 1)) :
-      WATERLINE_DEPTH_BYTE + Math.round(y / maxHeight * (255 - WATERLINE_DEPTH_BYTE));
+    const depth = heightByte(image.modelHeight[index], minHeight, maxHeight);
     result.data.set([depth, depth, depth, 255], byte);
   }
   return result;

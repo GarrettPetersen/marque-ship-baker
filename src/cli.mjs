@@ -1,5 +1,6 @@
 import { lstat, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { PNG } from "pngjs";
 import { loadShipModel } from "./model.mjs";
 import { bakeDockside, bakeSailing, createRaster, putRaster } from "./raster.mjs";
@@ -7,11 +8,11 @@ import { createSeaTrial, TRIAL_PATH } from "./trial.mjs";
 import { ATLAS_HEIGHT, COLUMNS, DOCK_HEIGHT, DOCK_WIDTH, FRAME_SIZE, HEADINGS,
   MAX_ATLAS_BYTES, requireRecord, SHEET_HEIGHT, SHEET_WIDTH, shipBakeDefinition, STATES } from "./format.mjs";
 
-const usage = "Usage: npm run bake -- config.json output-directory\n       npm run check -- output-directory/pack";
-const [command, ...args] = process.argv.slice(2);
+import { MAX_OAR_PATCH_BYTES, MAX_OAR_PATCH_STATIONS, readOarPatches } from "./oar-patches.mjs";
 
-try {
-  if ((command === "bake" && args.length === 2)) {
+const usage = "Usage: npm run bake -- config.json output-directory\n       npm run check -- output-directory/pack";
+export async function runShipBaker([command, ...args]) {
+  if (command === "bake" && args.length === 2) {
     await bake(resolve(args[0]), resolve(args[1]));
     process.stdout.write(`Install ${join(resolve(args[1]), "pack")} through the game's Mods folder.\n`);
   } else if (command === "check" && args.length === 1) {
@@ -19,16 +20,21 @@ try {
     process.stdout.write("Ship bake entry and all sprite frames passed validation.\n");
   } else if (command === "--help" || command === undefined) process.stdout.write(`${usage}\n`);
   else throw new Error(usage);
-} catch (error) {
-  process.stderr.write(`${error.message}\n`);
-  process.exitCode = 1;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try { await runShipBaker(process.argv.slice(2)); }
+  catch (error) {
+    process.stderr.write(`${error.message}\n`);
+    process.exitCode = 1;
+  }
 }
 
 async function bake(configPath, output) {
   const config = validateConfig(await json(configPath));
   const root = dirname(configPath);
   const model = await loadShipModel(resolve(root, config.model), config.sails);
-  const { color, sinkDepth } = bakeSailing(model, config);
+  const { color, sinkDepth, oarPatches } = bakeSailing(model, config);
   validateAtlases(color, sinkDepth);
   const dockside = bakeDockside(model, config);
   const painted = config.paintover ? await readPng(resolve(root, config.paintover), DOCK_WIDTH, DOCK_HEIGHT) : null;
@@ -48,7 +54,8 @@ async function bake(configPath, output) {
       writeJson(join(pack, "pack.json"), {
         schemaVersion: 2, contentApiVersion: 1, id: config.packId, version: config.version, nameKey,
         dependencies: [], files: { entries: { "ship-bake": ["ship.json"], "historical-battle": [TRIAL_PATH] },
-          locales: { en: "en.json" }, resources: [definition.image, definition.sinkDepth] }
+          locales: { en: "en.json" }, resources: [definition.image, definition.sinkDepth,
+            ...(definition.rowing ? [definition.rowing.patches] : [])] }
       }),
       writeJson(join(pack, "ship.json"), definition),
       writeJson(join(pack, TRIAL_PATH), trial.scenario),
@@ -56,6 +63,10 @@ async function bake(configPath, output) {
       writePng(join(pack, definition.image), color),
       writePng(join(pack, definition.sinkDepth), sinkDepth),
       writePng(join(review, "contact-sheet.png"), color),
+      ...(definition.rowing ? [
+        writeFile(join(pack, definition.rowing.patches), oarPatches),
+        writePng(join(review, "rowing-contact-sheet.png"), rowingContactSheet(color, sinkDepth, config, oarPatches))
+      ] : []),
       writePng(join(review, "dockside-geometry.png"), dockside),
       writeJson(join(review, "dockside-registration.json"), {
         width: dockside.width, height: dockside.height, waterlinePx: dockside.waterlinePx
@@ -73,7 +84,7 @@ async function bake(configPath, output) {
 
 function validateConfig(config) {
   requireRecord(config, ["packId", "name", "version", "baseShipSlug", "model", "sails", "waterlineY",
-    "spriteSizePx", "paintover"], "ship config");
+    "spriteSizePx", "paintover", "oars", "cannons"], "ship config");
   identity(config.packId, config.version, config.baseShipSlug);
   if (typeof config.name !== "string" || !config.name.trim() || [...config.name].length > 48 ||
       /[{}\p{Cc}]/u.test(config.name)) throw new Error("Provide a plain ship name of up to 48 characters");
@@ -81,14 +92,44 @@ function validateConfig(config) {
       config.paintover !== undefined && (typeof config.paintover !== "string" || !config.paintover)) {
     throw new Error("Provide a model path and an optional paintover PNG path");
   }
-  if (!Array.isArray(config.sails) || !config.sails.length || config.sails.length > 16 ||
+  if (!Array.isArray(config.sails) || (!config.oars && !config.sails.length) || config.sails.length > 16 ||
       new Set(config.sails).size !== config.sails.length ||
       config.sails.some(name => typeof name !== "string" || !name.trim()) ||
       !Number.isFinite(config.waterlineY) ||
       !Number.isInteger(config.spriteSizePx) || config.spriteSizePx < 16 || config.spriteSizePx > FRAME_SIZE - 4) {
-    throw new Error("Use 1–16 unique sail node names, a finite waterlineY, and spriteSizePx between 16 and 43");
+    throw new Error("Use up to 16 unique sail mesh names, sails or an oar rig, a finite waterlineY, and spriteSizePx between 16 and 43");
   }
-  return config;
+  if (config.cannons !== undefined && (!Number.isSafeInteger(config.cannons) || config.cannons < 0)) {
+    throw new Error("Sea trial cannon count must be a nonnegative integer");
+  }
+  return { ...config, oars: config.oars === undefined ? undefined : validateOarRig(config.oars) };
+}
+
+function validateOarRig(rig) {
+  const dimensions = ["shaftLength", "bladeLength", "shaftRadius", "bladeRadius"];
+  requireRecord(rig, ["stations", "sweepScale", "liftScale", "inboardLength", ...dimensions], "oar rig");
+  if (!Array.isArray(rig.stations) || rig.stations.length < 1 || rig.stations.length > MAX_OAR_PATCH_STATIONS ||
+      dimensions.some(key => !Number.isFinite(rig[key]) || rig[key] <= 0) ||
+      rig.inboardLength !== undefined && (!Number.isFinite(rig.inboardLength) || rig.inboardLength < 0) ||
+      !optionalPositive(rig.sweepScale, Math.PI / 3) || !optionalPositive(rig.liftScale)) {
+    throw new Error("Provide 1–12 oar stations and positive shaft/blade lengths and radii");
+  }
+  const used = new Set();
+  for (const station of rig.stations) {
+    if (!Array.isArray(station) || !station.length) throw new Error("Each oar station needs one or more pivots");
+    for (const pivot of station) {
+      if (!Array.isArray(pivot) || pivot.length !== 3 || !pivot.every(Number.isFinite) || used.has(pivot.join(","))) {
+        throw new Error("Each oar pivot must be a unique [x, y, z] position in the model");
+      }
+      used.add(pivot.join(","));
+    }
+  }
+  if (used.size > 128) throw new Error("Use at most 128 oar pivots");
+  return rig;
+}
+
+function optionalPositive(value, max = Infinity) {
+  return value === undefined || Number.isFinite(value) && value > 0 && value <= max;
 }
 
 function identity(packId, version, baseShipSlug) {
@@ -97,7 +138,7 @@ function identity(packId, version, baseShipSlug) {
       typeof version !== "string" || version.length > 32 ||
       !/^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.test(version) ||
       typeof baseShipSlug !== "string" || !/^[a-z][a-z0-9-]{0,47}$/.test(baseShipSlug)) {
-    throw new Error("Use a dotted packId, an exact version such as 1.0.0, and a built-in sail-only ship slug");
+    throw new Error("Use a dotted packId, an exact version such as 1.0.0, and a compatible stock ship slug");
   }
 }
 
@@ -108,9 +149,9 @@ async function checkPack(directory) {
     throw new Error("Expected a schema-2 mod pack with one ship-bake entry");
   }
   const def = await json(join(directory, safeResourcePath(paths[0], ".json")));
-  requireRecord(def, ["version", "id", "baseShipSlug", "image", "sinkDepth"], "ship-bake entry");
+  requireRecord(def, ["version", "id", "baseShipSlug", "image", "sinkDepth", "rowing"], "ship-bake entry");
   identity(manifest.id, manifest.version, def.baseShipSlug);
-  if (def.version !== 1 || typeof def.id !== "string" || !def.id.startsWith(`${manifest.id}:`) ||
+  if (![1, 2].includes(def.version) || (def.version === 2) !== (def.rowing !== undefined) || typeof def.id !== "string" || !def.id.startsWith(`${manifest.id}:`) ||
       def.image === def.sinkDepth ||
       ![def.image, def.sinkDepth].every(path => manifest.files.resources?.includes(path))) {
     throw new Error("Ship-bake entry needs a unique pack-owned ID and two declared PNG resources");
@@ -125,14 +166,47 @@ async function checkPack(directory) {
   const assets = await Promise.all([def.image, def.sinkDepth].map(path =>
     readPng(join(directory, safeResourcePath(path, ".png")), SHEET_WIDTH, ATLAS_HEIGHT)));
   validateAtlases(...assets);
+  if (def.rowing) {
+    requireRecord(def.rowing, ["stationCount", "patches"], "ship-bake rowing rig");
+    const path = safeResourcePath(def.rowing.patches, ".bin");
+    if (!path.startsWith("ships/") || !manifest.files.resources?.includes(path)) {
+      throw new Error("Declare the rowing patch file in the pack resources");
+    }
+    const fullPath = join(directory, path);
+    const info = await stat(fullPath);
+    if (!info.isFile() || info.size > MAX_OAR_PATCH_BYTES) throw new Error("Invalid oar patch file size");
+    const bytes = await readFile(fullPath);
+    if (bytes[5] !== 0 && bytes[5] !== 1) throw new Error("Invalid oar patch sail flag");
+    readOarPatches(bytes, { stationCount: def.rowing.stationCount, hasSails: bytes[5] === 1 });
+  }
 }
 
 function safeResourcePath(path, extension) {
   if (typeof path !== "string" || path.length > 240 || !path.endsWith(extension) ||
-      !/^(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.(?:json|png)$/.test(path)) {
+      !/^(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.(?:json|png|bin)$/.test(path)) {
     throw new Error(`Invalid pack resource path: ${String(path).slice(0, 100)}`);
   }
   return path;
+}
+
+function rowingContactSheet(color, depth, config, bytes) {
+  const stationCount = config.oars.stations.length;
+  const patches = readOarPatches(bytes, { stationCount, hasSails: config.sails.length > 0 });
+  const review = createRaster(FRAME_SIZE * 6, FRAME_SIZE * 12);
+  const reviewDepth = createRaster(review.width, review.height);
+  for (let viewing = 0; viewing < 2; viewing++) for (let mode = 0; mode < 3; mode++) {
+    for (let staffing = 0; staffing < 2; staffing++) for (let phase = 0; phase < 6; phase++) {
+      const heading = viewing * 24;
+      const x = phase * FRAME_SIZE;
+      const y = (viewing * 6 + mode * 2 + staffing) * FRAME_SIZE;
+      const srcY = Math.floor(heading / COLUMNS) * FRAME_SIZE;
+      putRaster(review, color, x, y, 0, srcY, FRAME_SIZE, FRAME_SIZE);
+      putRaster(reviewDepth, depth, x, y, 0, srcY, FRAME_SIZE, FRAME_SIZE);
+      patches.apply(review.data, reviewDepth.data, (mode * 6 + phase) * HEADINGS + heading,
+        staffing ? stationCount : 1, review.width, x, y);
+    }
+  }
+  return review;
 }
 
 function validateAtlases(color, depth) {

@@ -1,0 +1,22 @@
+{
+  "packId": "example.trial-canoe",
+  "name": "Trial Canoe",
+  "version": "1.0.0",
+  "baseShipSlug": "mesoamerican-dugout-canoe",
+  "model": "trial-canoe.glb",
+  "sails": [],
+  "cannons": 0,
+  "waterlineY": 0,
+  "spriteSizePx": 27,
+  "oars": {
+    "shaftLength": 0.75,
+    "bladeLength": 0.32,
+    "shaftRadius": 0.084,
+    "bladeRadius": 0.14,
+    "inboardLength": 0.15,
+    "stations": [
+      [[-0.51, 0.04, -0.43], [0.51, 0.04, -0.43]],
+      [[-0.51, 0.04, 0.42], [0.51, 0.04, 0.42]]
+    ]
+  }
+}

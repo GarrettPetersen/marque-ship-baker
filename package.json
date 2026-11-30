@@ -1,20 +1,24 @@
 {
   "name": "marque-ship-baker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Bake 3D sailing ships into pixel art and mod packs for Marque & Reprisal",
   "license": "MIT",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "bake": "node src/cli.mjs bake",
     "check": "node src/cli.mjs check",
     "sample": "node examples/packet/make-model.mjs",
+    "sample:rowing": "node examples/packet/make-model.mjs examples/rowing/trial-galley.glb --rowing && node examples/packet/make-model.mjs examples/rowing/trial-canoe.glb --oar-only",
     "test": "node --test"
   },
   "dependencies": {
     "@gltf-transform/core": "4.3.0",
     "jpeg-js": "0.4.4",
-    "pngjs": "7.0.0"
+    "pngjs": "7.0.0",
+    "three": "0.170.0"
   }
 }

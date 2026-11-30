@@ -1,6 +1,6 @@
 export const TRIAL_PATH = "scenarios/sea-trial.json";
 
-export function createSeaTrial({ packId, name, baseShipSlug }) {
+export function createSeaTrial({ packId, name, baseShipSlug, sails, oars, cannons = 2 }) {
   const id = suffix => `${packId}:${suffix}`;
   const captain = id("captain");
   const texts = {
@@ -11,20 +11,22 @@ export function createSeaTrial({ packId, name, baseShipSlug }) {
     [id("rival")]: "Guard ship",
     [id("home-division")]: "Trial crew",
     [id("rival-division")]: "Bay guard",
-    [id("opening")]: "The wind is steady. Let us see how she handles under sail.",
+    [id("opening")]: oars
+      ? sails.length ? "The wind is steady. Let us try her under sail and oar." : "Take your oars. Let us see how she answers the helm."
+      : "The wind is steady. Let us see how she handles under sail.",
     [id("victory")]: "She answered the helm well. Take her back to harbour.",
     [id("defeat")]: "That was a hard trial. We shall try again with another tide.",
     [id("draw")]: "The trial is over. We have learned what we came to learn."
   };
   const speech = outcome => [{ mode: "address", speakerId: captain, listenerId: null, textKey: id(outcome) }];
-  function side(suffix, name, color, headingRad, longitudeDeg, shipSlug, factionId, commander) {
+  function side(suffix, name, color, headingRad, longitudeDeg, shipSlug, factionId, commander, cannons) {
     return {
       id: id(suffix), name, shortName: name, nameKey: id(suffix), color, headingRad,
       squadrons: [{
         id: id(`${suffix}-division`), name, nameKey: id(`${suffix}-division`), commander,
         longitudeDeg, latitudeDeg: 38.5, count: 1, frontage: 1, tacticalSize: 1, tacticalFrontage: 1,
         tacticalRowSpacingPx: 210, tacticalColumnSpacingPx: 220,
-        shipGroups: [{ shipSlug, count: 1, role: "line", factionId, cannons: 2, portableWeaponItemIds: [] }]
+        shipGroups: [{ shipSlug, count: 1, role: "line", factionId, cannons, portableWeaponItemIds: [] }]
       }]
     };
   }
@@ -61,9 +63,9 @@ export function createSeaTrial({ packId, name, baseShipSlug }) {
         }
       },
       sides: [
-        side("home", texts[id("home")], "#4f8fba", -Math.PI / 4, 21.4, baseShipSlug, "venice", "Marco"),
+        side("home", texts[id("home")], "#4f8fba", -Math.PI / 4, 21.4, baseShipSlug, "venice", "Marco", cannons),
         side("rival", texts[id("rival")], "#c04b56", Math.PI, 21.75,
-          baseShipSlug === "small-cog" ? "caravel" : "small-cog", "ottoman", "Kemal")
+          baseShipSlug === "small-cog" ? "caravel" : "small-cog", "ottoman", "Kemal", 2)
       ]
     }
   };

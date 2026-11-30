@@ -2,6 +2,9 @@
 import { Accessor, Document, NodeIO } from "@gltf-transform/core";
 import { fileURLToPath } from "node:url";
 
+const [destination, rig] = process.argv.slice(2);
+const hasSails = rig !== "--oar-only";
+
 const doc = new Document();
 const buffer = doc.createBuffer();
 const scene = doc.createScene("Packet boat");
@@ -20,13 +23,15 @@ function primitive(points, material) {
 function object(name, parts) {
   const mesh = doc.createMesh(name);
   for (const [points, material] of parts) mesh.addPrimitive(primitive(points, material));
-  scene.addChild(doc.createNode(name).setMesh(mesh));
+  const node = doc.createNode(name).setMesh(mesh);
+  scene.addChild(node);
+  return node;
 }
 const quad = (a, b, c, d) => [a, b, c, a, c, d];
 function box(name, [x, y, z], [w, h, d], material) {
   const [a, b, c, e] = [[x,y,z],[x+w,y,z],[x+w,y+h,z],[x,y+h,z]];
   const [f, g, i, j] = [a,b,c,e].map(([px,py,pz]) => [px,py,pz+d]);
-  object(name, [[[
+  return object(name, [[[
     ...quad(b,a,e,c), ...quad(f,g,i,j), ...quad(a,f,j,e),
     ...quad(g,b,c,i), ...quad(e,j,i,c), ...quad(a,b,g,f)
   ],material]]);
@@ -50,14 +55,15 @@ for (const ring of [rings[0],rings.at(-1).toReversed()]) {
 }
 object("Hull", [[sides,teak],[bilge,keel],[boards,deck]]);
 box("After cabin",[-0.31,0.24,-1.49],[0.62,0.23,0.62],teak);
-box("Mainmast",[-0.045,0.22,-0.05],[0.09,2.32,0.09],deck);
-box("Mainyard",[-0.93,2.24,0.027],[1.86,0.07,0.07],deck);
-box("Bowsprit",[-0.035,0.43,1.70],[0.07,0.07,0.65],deck);
-const top = [ [-0.88,2.24,0.11], [-0.37,2.24,0.12], [0.38,2.24,0.12], [0.87,2.24,0.11] ];
-const foot = [ [-0.68,0.81,0.32], [-0.29,0.75,0.55], [0.30,0.75,0.55], [0.70,0.81,0.33] ];
-const panels = top.slice(0,-1).map((p,i) => [quad(p, top[i+1], foot[i+1], foot[i]), i === 1 ? stripe : cream]);
-object("Mainsail", panels);
-
-const output = process.argv[2] ?? fileURLToPath(new URL("packet.glb", import.meta.url));
+if (hasSails) {
+  box("Mainmast",[-0.045,0.22,-0.05],[0.09,2.32,0.09],deck);
+  box("Mainyard",[-0.93,2.24,0.027],[1.86,0.07,0.07],deck);
+  box("Bowsprit",[-0.035,0.43,1.70],[0.07,0.07,0.65],deck);
+  const top = [ [-0.88,2.24,0.11], [-0.37,2.24,0.12], [0.38,2.24,0.12], [0.87,2.24,0.11] ];
+  const foot = [ [-0.68,0.81,0.32], [-0.29,0.75,0.55], [0.30,0.75,0.55], [0.70,0.81,0.33] ];
+  const panels = top.slice(0,-1).map((p,i) => [quad(p, top[i+1], foot[i+1], foot[i]), i === 1 ? stripe : cream]);
+  object("Mainsail", panels);
+}
+const output = destination ?? fileURLToPath(new URL("packet.glb", import.meta.url));
 await new NodeIO().write(output, doc);
 process.stdout.write(`Wrote ${output}\n`);
